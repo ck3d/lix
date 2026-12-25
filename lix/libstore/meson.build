@@ -138,6 +138,7 @@ libstore_setting_definitions = files(
   'settings/print-missing.md',
   'settings/require-drop-supplementary-groups.md',
   'settings/require-sigs.md',
+  'settings/restrict-store-enumeration.md',
   'settings/run-diff-hook.md',
   'settings/sandbox-build-dir.md',
   'settings/sandbox-dev-shm-size.md',

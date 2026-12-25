@@ -1,6 +1,7 @@
 #include "lix/libstore/daemon.hh"
 #include "filetransfer.hh"
 #include "libstore/path.hh"
+#include "lix/libstore/local-store.hh"
 #include "libutil/async.hh"
 #include "libutil/hash.hh"
 #include "libutil/logging-rpc.hh"
@@ -67,6 +68,8 @@ Sink & operator << (Sink & sink, const Logger::Fields & fields)
 struct TunnelLogger : public Logger
 {
     FdSink & to;
+    Logger * daemonLogger;
+    TrustedFlag trusted;
 
     struct State
     {
@@ -76,7 +79,17 @@ struct TunnelLogger : public Logger
 
     SyncCell<State> state_;
 
-    TunnelLogger(FdSink & to) : to(to) {}
+    TunnelLogger(FdSink & to, Logger * daemonLogger, TrustedFlag trusted)
+        : to(to)
+        , daemonLogger(daemonLogger)
+        , trusted(trusted)
+    {
+    }
+
+    bool redirectToDaemonLogger() const
+    {
+        return detail::inAutoGCThread && !trusted && settings.restrictStoreEnumeration;
+    }
 
     BufferState enqueueMsg(const std::string & s)
     {
@@ -101,6 +114,10 @@ struct TunnelLogger : public Logger
 
     BufferState log(Verbosity lvl, std::string_view s) override
     {
+        if (redirectToDaemonLogger()) {
+            return daemonLogger->log(lvl, s);
+        }
+
         if (lvl > getVerbosity()) {
             return BufferState::HasSpace;
         }
@@ -112,6 +129,10 @@ struct TunnelLogger : public Logger
 
     BufferState logEI(const ErrorInfo & ei) override
     {
+        if (redirectToDaemonLogger()) {
+            return daemonLogger->logEI(ei);
+        }
+
         if (ei.level > getVerbosity()) {
             return BufferState::HasSpace;
         }
@@ -165,6 +186,9 @@ struct TunnelLogger : public Logger
         ActivityId parent
     ) override
     {
+        if (redirectToDaemonLogger()) {
+            return BufferState::HasSpace;
+        }
         StringSink buf;
         buf << STDERR_START_ACTIVITY << act << lvl << type << s << fields << parent;
         return enqueueMsg(buf.s);
@@ -172,6 +196,9 @@ struct TunnelLogger : public Logger
 
     BufferState stopActivityImpl(ActivityId act) override
     {
+        if (redirectToDaemonLogger()) {
+            return BufferState::HasSpace;
+        }
         StringSink buf;
         buf << STDERR_STOP_ACTIVITY << act;
         return enqueueMsg(buf.s);
@@ -179,9 +206,79 @@ struct TunnelLogger : public Logger
 
     BufferState resultImpl(ActivityId act, ResultType type, const Fields & fields) override
     {
+        if (redirectToDaemonLogger()) {
+            return BufferState::HasSpace;
+        }
         StringSink buf;
         buf << STDERR_RESULT << act << type << fields;
         return enqueueMsg(buf.s);
+    }
+};
+
+struct AutoGCFilteringLogger : public WrappedLogger
+{
+    std::unique_ptr<Logger> ownedParent;
+    Logger * daemonLogger;
+    TrustedFlag trusted;
+
+    AutoGCFilteringLogger(Logger * clientLogger, Logger * daemonLogger, TrustedFlag trusted)
+        : WrappedLogger(*clientLogger)
+        , ownedParent(clientLogger)
+        , daemonLogger(daemonLogger)
+        , trusted(trusted)
+    {
+    }
+
+    bool redirectToDaemonLogger() const
+    {
+        return detail::inAutoGCThread && !trusted && settings.restrictStoreEnumeration;
+    }
+
+    BufferState log(Verbosity lvl, std::string_view s) override
+    {
+        if (redirectToDaemonLogger()) {
+            return daemonLogger->log(lvl, s);
+        }
+        return WrappedLogger::log(lvl, s);
+    }
+
+    BufferState logEI(const ErrorInfo & ei) override
+    {
+        if (redirectToDaemonLogger()) {
+            return daemonLogger->logEI(ei);
+        }
+        return WrappedLogger::logEI(ei);
+    }
+
+    BufferState startActivityImpl(
+        ActivityId act,
+        Verbosity lvl,
+        ActivityType type,
+        const std::string & s,
+        const Fields & fields,
+        ActivityId parent
+    ) override
+    {
+        if (redirectToDaemonLogger()) {
+            return BufferState::HasSpace;
+        }
+        return WrappedLogger::startActivityImpl(act, lvl, type, s, fields, parent);
+    }
+
+    BufferState stopActivityImpl(ActivityId act) override
+    {
+        if (redirectToDaemonLogger()) {
+            return BufferState::HasSpace;
+        }
+        return WrappedLogger::stopActivityImpl(act);
+    }
+
+    BufferState resultImpl(ActivityId act, ResultType type, const Fields & fields) override
+    {
+        if (redirectToDaemonLogger()) {
+            return BufferState::HasSpace;
+        }
+        return WrappedLogger::resultImpl(act, type, fields);
     }
 };
 
@@ -190,6 +287,27 @@ static void requireTrustedRepair(TrustedFlag trusted, RepairFlag repair)
     if (repair && !trusted) {
         throw Error("repairing is not allowed because you are not in 'trusted-users'");
     }
+}
+
+/* Knowing a store path grants access to it, so do not reveal unknown ones
+   when 'restrict-store-enumeration' is enabled. In the legacy protocol, call
+   this after reading the arguments and startWork(). */
+static void requireTrustedEnumeration(TrustedFlag trusted)
+{
+    if (settings.restrictStoreEnumeration && !trusted) {
+        throw Error(
+            "enumerating store paths is not allowed because 'restrict-store-enumeration' is "
+            "enabled and you are not in 'trusted-users'"
+        );
+    }
+}
+
+static ValidPathInfo censorPathInfo(ValidPathInfo info, TrustedFlag trusted)
+{
+    if (settings.restrictStoreEnumeration && !trusted) {
+        info.deriver = std::nullopt;
+    }
+    return info;
 }
 
 static void performOp(
@@ -278,6 +396,7 @@ static void performOp(
     case WorkerProto::Op::QueryValidDerivers: {
         auto path = store->parseStorePath(readString(from));
         logger->startWork();
+        requireTrustedEnumeration(trusted);
         StorePathSet paths;
 
         #pragma GCC diagnostic push
@@ -367,7 +486,7 @@ static void performOp(
         }();
         logger->stopWork();
 
-        to << WorkerProto::Serialise<ValidPathInfo>::write(wconn, *pathInfo);
+        to << WorkerProto::Serialise<ValidPathInfo>::write(wconn, censorPathInfo(*pathInfo, trusted));
         break;
     }
 
@@ -559,6 +678,7 @@ static void performOp(
 
     case WorkerProto::Op::FindRoots: {
         logger->startWork();
+        requireTrustedEnumeration(trusted);
         auto & gcStore = require<GcStore>(*store);
         Roots roots = aio.blockOn(gcStore.findRoots(!trusted));
         logger->stopWork();
@@ -590,6 +710,7 @@ static void performOp(
         GCResults results;
 
         logger->startWork();
+        requireTrustedEnumeration(trusted);
         if (options.ignoreLiveness)
             throw Error("ignore-liveness is not supported via the Lix daemon; try running the command again with `--store local` and as the user that owns the Nix store (usually root)");
         auto & gcStore = require<GcStore>(*store);
@@ -671,6 +792,7 @@ static void performOp(
 
     case WorkerProto::Op::QueryAllValidPaths: {
         logger->startWork();
+        requireTrustedEnumeration(trusted);
         auto paths = aio.blockOn(store->queryAllValidPaths());
         logger->stopWork();
         to << WorkerProto::write(wconn, paths);
@@ -690,7 +812,8 @@ static void performOp(
         logger->stopWork();
         if (info) {
             to << 1;
-            to << WorkerProto::write(wconn, static_cast<const UnkeyedValidPathInfo &>(*info));
+            auto censored = censorPathInfo(*info, trusted);
+            to << WorkerProto::write(wconn, static_cast<const UnkeyedValidPathInfo &>(censored));
         } else {
             to << 0;
         }
@@ -699,6 +822,7 @@ static void performOp(
 
     case WorkerProto::Op::OptimiseStore:
         logger->startWork();
+        requireTrustedEnumeration(trusted);
         aio.blockOn(store->optimiseStore());
         logger->stopWork();
         to << 1;
@@ -708,6 +832,7 @@ static void performOp(
         bool checkContents = readBool(from);
         bool repair = readBool(from);
         logger->startWork();
+        requireTrustedEnumeration(trusted);
         if (repair && !trusted)
             throw Error("you are not privileged to repair paths");
         bool errors = aio.blockOn(store->verifyStore(checkContents, (RepairFlag) repair));
@@ -889,8 +1014,8 @@ void processLegacyConnection(
     if (clientVersion < MIN_SUPPORTED_WORKER_PROTO_VERSION)
         throw Error("the Nix client version is too old");
 
-    auto tunnelLogger = new TunnelLogger(to);
     auto prevLogger = nix::logger;
+    auto tunnelLogger = new TunnelLogger(to, prevLogger, trusted);
     logger = tunnelLogger;
 
     // FIXME: what is *supposed* to be in this even?
@@ -952,9 +1077,12 @@ struct LegacyState
 struct LegacyProtocolImpl final : LegacyProtocol::Server
 {
     ref<LegacyState> state;
+    Logger * daemonLogger;
     bool loggerSet = false;
 
-    LegacyProtocolImpl(TrustedFlag trusted, ref<Store> store) : state(make_ref<LegacyState>(store, trusted))
+    LegacyProtocolImpl(TrustedFlag trusted, ref<Store> store, Logger * daemonLogger)
+        : state(make_ref<LegacyState>(store, trusted))
+        , daemonLogger(daemonLogger)
     {
     }
 
@@ -1113,7 +1241,8 @@ struct LegacyProtocolImpl final : LegacyProtocol::Server
                 writer = nullptr;
                 auto path = TRY_AWAIT(finish());
                 auto info = TRY_AWAIT(state->store->queryPathInfo(path));
-                RPC_FILL_STRUCT(context.initResults(), initResult, *info, *state->store);
+                auto censored = censorPathInfo(*info, state->trusted);
+                RPC_FILL_STRUCT(context.initResults(), initResult, censored, *state->store);
             });
         }
     };
@@ -1225,6 +1354,7 @@ struct LegacyProtocolImpl final : LegacyProtocol::Server
     kj::Promise<void> collectGarbage(CollectGarbageContext context) override
     {
         return RPC_IMPL({
+            requireTrustedEnumeration(state->trusted);
             auto args = context.getParams();
             GCOptions options;
             options.action = from(args.getAction());
@@ -1252,6 +1382,7 @@ struct LegacyProtocolImpl final : LegacyProtocol::Server
     kj::Promise<void> findRoots(FindRootsContext context) override
     {
         return RPC_IMPL({
+            requireTrustedEnumeration(state->trusted);
             auto & gcStore = require<GcStore>(*state->store);
             Roots roots = TRY_AWAIT(gcStore.findRoots(!state->trusted));
 
@@ -1281,12 +1412,16 @@ struct LegacyProtocolImpl final : LegacyProtocol::Server
 
     kj::Promise<void> optimiseStore(OptimiseStoreContext context) override
     {
-        return RPC_IMPL({ TRY_AWAIT(state->store->optimiseStore()); });
+        return RPC_IMPL({
+            requireTrustedEnumeration(state->trusted);
+            TRY_AWAIT(state->store->optimiseStore());
+        });
     }
 
     kj::Promise<void> queryAllValidPaths(QueryAllValidPathsContext context) override
     {
         return RPC_IMPL({
+            requireTrustedEnumeration(state->trusted);
             auto valid = TRY_AWAIT(state->store->queryAllValidPaths());
             RPC_FILL(context.initResults(), initResult, valid, *state->store);
         });
@@ -1316,6 +1451,7 @@ struct LegacyProtocolImpl final : LegacyProtocol::Server
     kj::Promise<void> queryReferrers(QueryReferrersContext context) override
     {
         return RPC_IMPL({
+            requireTrustedEnumeration(state->trusted);
             StorePath path = rpc::from(context.getParams().getPath(), *state->store);
             StorePathSet paths = TRY_AWAIT(state->store->queryReferrers(path));
             RPC_FILL_LIST(context.initResults(), initResult, paths, *state->store);
@@ -1325,6 +1461,7 @@ struct LegacyProtocolImpl final : LegacyProtocol::Server
     kj::Promise<void> queryValidDerivers(QueryValidDeriversContext context) override
     {
         return RPC_IMPL({
+            requireTrustedEnumeration(state->trusted);
             StorePath path = rpc::from(context.getParams().getPath(), *state->store);
             StorePathSet paths = TRY_AWAIT(state->store->queryValidDerivers(path));
             RPC_FILL_LIST(context.initResults(), initResult, paths, *state->store);
@@ -1379,7 +1516,8 @@ struct LegacyProtocolImpl final : LegacyProtocol::Server
                 // sent as not present.
             }
             if (info) {
-                RPC_FILL_STRUCT(context.initResults().initResult(), initSome, *info, *state->store);
+                auto censored = censorPathInfo(*info, state->trusted);
+                RPC_FILL_STRUCT(context.initResults().initResult(), initSome, censored, *state->store);
             } else {
                 context.initResults().initResult().setNone();
             }
@@ -1417,6 +1555,7 @@ struct LegacyProtocolImpl final : LegacyProtocol::Server
     kj::Promise<void> verifyStore(VerifyStoreContext context) override
     {
         return RPC_IMPL({
+            requireTrustedEnumeration(state->trusted);
             bool checkContents = context.getParams().getCheckContents();
             bool repair = context.getParams().getRepair();
             if (repair && !state->trusted) {
@@ -1454,7 +1593,9 @@ struct LegacyProtocolImpl final : LegacyProtocol::Server
                 throw Error("logger already set");
             }
 
-            logger = rpc::log::makeRpcLoggerClient(context.getParams().getLogger());
+            logger = new AutoGCFilteringLogger(
+                rpc::log::makeRpcLoggerClient(context.getParams().getLogger()), daemonLogger, state->trusted
+            );
             loggerSet = true;
         });
     }
@@ -1470,17 +1611,23 @@ struct BootstrapImpl final : Bootstrap::Server
 
     TrustedFlag trusted;
     ref<Store> store;
+    Logger * daemonLogger;
     std::map<kj::StringPtr, ProtocolEntry> protocols;
     bool used = false;
 
-    BootstrapImpl(TrustedFlag trusted, ref<Store> store) : trusted(trusted), store(store)
+    BootstrapImpl(TrustedFlag trusted, ref<Store> store, Logger * daemonLogger)
+        : trusted(trusted)
+        , store(store)
+        , daemonLogger(daemonLogger)
     {
         if (store->isThreadSafe()) {
             protocols.emplace(
                 rpc::daemon::UNSTABLE_LEGACY_TUNNELED,
-                ProtocolEntry{"tunneled legacy wire protocol", [](TrustedFlag trusted, ref<Store> store) {
-                                  return kj::heap<LegacyProtocolImpl>(trusted, store);
-                              }}
+                ProtocolEntry{
+                    "tunneled legacy wire protocol", [daemonLogger](TrustedFlag trusted, ref<Store> store) {
+                        return kj::heap<LegacyProtocolImpl>(trusted, store, daemonLogger);
+                    }
+                }
             );
         }
     }
@@ -1534,7 +1681,7 @@ try {
     // TODO trace encoders can do neat error info things, use them. we could stuff some serialized
     // error struct into the remote trace field instead of using result types and get pipelineable
     // calls out of it. needs more investigation to say if it's worth the possible reporting skew.
-    capnp::TwoPartyServer server{kj::heap<BootstrapImpl>(trusted, store)};
+    capnp::TwoPartyServer server{kj::heap<BootstrapImpl>(trusted, store, logger)};
 
     // NOTE we can't easily disconnect a peer without shutting shutting down the socket connection
     // independently of capnp since capnp does not offer such functionality. shutting down sockets

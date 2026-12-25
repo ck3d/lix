@@ -38,6 +38,9 @@
 
 namespace nix {
 
+namespace detail {
+thread_local bool inAutoGCThread = false;
+}
 
 constexpr static const std::string_view gcSocketPath = "/gc-socket/socket";
 constexpr static const std::string_view gcRootsDir = "gcroots";
@@ -61,7 +64,12 @@ static void makeSymlink(const Path & link, const Path & target)
 kj::Promise<Result<void>> LocalStore::addIndirectRoot(const Path & path)
 try {
     std::string hash = base32Encode(hashString(HashType::SHA1, path));
-    Path realRoot = canonPath(fmt("%1%/%2%/auto/%3%", config().stateDir, gcRootsDir, hash));
+    Path autoDir = canonPath(fmt("%1%/%2%/auto", config().stateDir, gcRootsDir));
+    createDirs(autoDir);
+    if (settings.restrictStoreEnumeration) {
+        stripDirectoryModeBits(autoDir, S_IRWXG | S_IRWXO);
+    }
+    Path realRoot = fmt("%1%/%2%", autoDir, hash);
     makeSymlink(realRoot, path);
     return {result::success()};
 } catch (...) {
@@ -970,8 +978,13 @@ kj::Promise<Result<void>> LocalStore::collectGarbage(const GCOptions & options, 
 try {
     std::atomic<bool> cancelSignal{false};
     auto finished = kj::newPromiseAndCrossThreadFulfiller<Result<void>>();
-    auto thr = std::async(std::launch::async, [&] {
-        KJ_DEFER(finished.fulfiller->fulfill(result::success()));
+    bool parentInAutoGC = detail::inAutoGCThread;
+    auto thr = std::async(std::launch::async, [&, parentInAutoGC] {
+        detail::inAutoGCThread = parentInAutoGC;
+        KJ_DEFER({
+            detail::inAutoGCThread = false;
+            finished.fulfiller->fulfill(result::success());
+        });
         AsyncIoRoot aio;
         aio.blockOn(collectGarbageImpl(options, results, cancelSignal));
     });
@@ -1035,6 +1048,8 @@ try {
 
         std::thread([promise{std::move(promise)}, this, avail, getAvail](NeverAsync = {}) mutable {
             setCurrentThreadName("auto gc");
+            detail::inAutoGCThread = true;
+            KJ_DEFER(detail::inAutoGCThread = false);
 
             try {
 

@@ -52,6 +52,97 @@
 
 namespace nix {
 
+static void stripFdModeBits(int fd, const Path & path, mode_t mask)
+{
+    struct stat st;
+    if (fstat(fd, &st) == -1) {
+        throw SysError("getting attributes of directory '%1%'", path);
+    }
+    mode_t curMode = st.st_mode & ~S_IFMT;
+    mode_t newMode = curMode & ~mask;
+    if (newMode != curMode) {
+        if (fchmod(fd, newMode) == -1) {
+            throw SysError("setting permissions on directory '%1%'", path);
+        }
+    }
+}
+
+void stripDirectoryModeBits(const Path & path, mode_t mask, bool ignoreMissing)
+{
+    AutoCloseFD fd{sys::open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
+    if (!fd) {
+        if (ignoreMissing && (errno == ENOENT || errno == ENOTDIR || errno == ELOOP)) {
+            return;
+        }
+        throw SysError("opening directory '%1%'", path);
+    }
+    stripFdModeBits(fd.get(), path, mask);
+}
+
+void restrictBuildLogDir(const Path & logDir, std::string_view hashPrefix)
+{
+    Path drvsDir = fmt("%s/%s", logDir, LocalFSStore::drvsLogDir);
+    Path dir = fmt("%s/%s", drvsDir, hashPrefix);
+    createDirs(dir);
+    if (settings.restrictStoreEnumeration) {
+        /* Log file names reveal store paths, so prevent listing log directories. */
+        stripDirectoryModeBits(dir, S_IRGRP | S_IROTH);
+        stripDirectoryModeBits(drvsDir, S_IRGRP | S_IROTH, /*ignoreMissing=*/true);
+    }
+}
+
+static void restrictExistingBuildLogDirs(const Path & drvsDir)
+{
+    AutoCloseFD drvsFd{sys::open(drvsDir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
+    if (!drvsFd) {
+        if (errno == ENOENT || errno == ENOTDIR || errno == ELOOP) {
+            return;
+        }
+        throw SysError("opening directory '%1%'", drvsDir);
+    }
+
+    /* Skip scanning existing buckets once drvsDir itself has been tightened
+       to avoid O(buckets) syscalls on every daemon connection; new buckets are
+       restricted on creation by restrictBuildLogDir(). */
+    struct stat st;
+    if (fstat(drvsFd.get(), &st) == -1) {
+        throw SysError("getting attributes of directory '%1%'", drvsDir);
+    }
+    mode_t curMode = st.st_mode & ~S_IFMT;
+    if ((curMode & (S_IRGRP | S_IROTH)) == 0) {
+        return;
+    }
+
+    AutoCloseDir dir{fdopendir(drvsFd.get())};
+    if (!dir) {
+        throw SysError("reading directory '%1%'", drvsDir);
+    }
+    drvsFd.release();
+
+    errno = 0;
+    while (auto * dirent = readdir(dir.get())) {
+        std::string_view name(dirent->d_name);
+        if (name == "." || name == "..") {
+            continue;
+        }
+        AutoCloseFD subFd{
+            sys::openat(dirfd(dir.get()), std::string(name), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        };
+        if (subFd) {
+            stripFdModeBits(subFd.get(), fmt("%s/%s", drvsDir, name), S_IRGRP | S_IROTH);
+        } else if (errno != ENOTDIR && errno != ELOOP && errno != ENOENT) {
+            throw SysError("opening directory '%1%/%2%'", drvsDir, name);
+        }
+        errno = 0;
+    }
+    if (errno) {
+        throw SysError("reading directory '%1%'", drvsDir);
+    }
+
+    /* Tighten drvsDir last so an interrupted migration resumes on the next open. */
+    stripFdModeBits(dirfd(dir.get()), drvsDir, S_IRGRP | S_IROTH);
+}
+
 std::string LocalStoreConfig::doc()
 {
     return
@@ -127,17 +218,27 @@ LocalStore::LocalStore(LocalStoreConfig config, Activity * parent)
     for (auto & perUserDir : {profilesDir + "/per-user", gcRootsDir + "/per-user"}) {
         createDirs(perUserDir);
         if (!config_.readOnly) {
-            if (sys::chmod(perUserDir, 0755) == -1) {
+            if (settings.restrictStoreEnumeration) {
+                stripDirectoryModeBits(perUserDir, S_IRGRP | S_IROTH);
+            } else if (sys::chmod(perUserDir, 0755) == -1) {
                 throw SysError("could not set permissions on '%s' to 755", perUserDir);
             }
         }
     }
 
+    if (settings.restrictStoreEnumeration && !config_.readOnly) {
+        stripDirectoryModeBits(linksDir, S_IRWXG | S_IRWXO);
+        stripDirectoryModeBits(tempRootsDir, S_IRWXG | S_IRWXO);
+        stripDirectoryModeBits(dbDir, S_IRWXO);
+        stripDirectoryModeBits(profilesDir, S_IRGRP | S_IROTH);
+        stripDirectoryModeBits(gcRootsDir, S_IRGRP | S_IROTH);
+        stripDirectoryModeBits(gcRootsDir + "/auto", S_IRWXG | S_IRWXO, /*ignoreMissing=*/true);
+        restrictExistingBuildLogDirs(fmt("%s/%s", config_.logDir, drvsLogDir));
+    }
+
     /* Optionally, create directories and set permissions for a
        multi-user install. */
-    if (getuid() == 0 && settings.buildUsersGroup != "") {
-        mode_t perm = 01775;
-
+    if (getuid() == 0 && settings.buildUsersGroup != "" && !config_.readOnly) {
         struct group * gr = sys::getgrnam(settings.buildUsersGroup);
         if (!gr)
             printError("warning: the group '%1%' specified in 'build-users-group' does not exist", settings.buildUsersGroup);
@@ -147,7 +248,16 @@ LocalStore::LocalStore(LocalStoreConfig config, Activity * parent)
                 throw SysError("getting attributes of path '%1%'", config_.realStoreDir);
             }
 
-            if (st.st_uid != 0 || st.st_gid != gr->gr_gid || (st.st_mode & ~S_IFMT) != perm) {
+            mode_t curMode = st.st_mode & ~S_IFMT;
+            mode_t perm = 01775;
+            if (settings.restrictStoreEnumeration) {
+                /* Remove group and other read permissions (01731: RFC 0097's
+                   g-r plus optional o-r) and any unwanted bits (such as S_IWOTH)
+                   without widening stricter admin modes. */
+                perm = (curMode & S_ISVTX) ? (curMode & 01731) : 01731;
+            }
+
+            if (st.st_uid != 0 || st.st_gid != gr->gr_gid || curMode != perm) {
                 if (sys::chown(config_.realStoreDir, 0, gr->gr_gid) == -1) {
                     throw SysError("changing ownership of path '%1%'", config_.realStoreDir);
                 }
@@ -156,6 +266,10 @@ LocalStore::LocalStore(LocalStoreConfig config, Activity * parent)
                 }
             }
         }
+    } else if (settings.restrictStoreEnumeration && !config_.readOnly) {
+        stripDirectoryModeBits(
+            config_.realStoreDir, S_IRGRP | S_IROTH, /*ignoreMissing=*/settings.allowSymlinkedStore
+        );
     }
 
     /* Ensure that the store and its parents are not symlinks. */
@@ -1751,7 +1865,7 @@ try {
 
     if (pathExists(logPath)) co_return result::success();
 
-    createDirs(dirOf(logPath));
+    restrictBuildLogDir(config_.logDir, baseName.substr(0, 2));
 
     auto tmpFile = makeTempSiblingPath(logPath);
 
