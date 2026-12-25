@@ -32,6 +32,9 @@
 
 namespace nix {
 
+namespace detail {
+thread_local bool inAutoGCThread = false;
+}
 
 constexpr static const std::string_view gcSocketPath = "/gc-socket/socket";
 constexpr static const std::string_view gcRootsDir = "gcroots";
@@ -55,7 +58,12 @@ static void makeSymlink(const Path & link, const Path & target)
 kj::Promise<Result<void>> LocalStore::addIndirectRoot(const Path & path)
 try {
     std::string hash = hashString(HashType::SHA1, path).to_string(HashFormat::Base32, false);
-    Path realRoot = canonPath(fmt("%1%/%2%/auto/%3%", config().stateDir, gcRootsDir, hash));
+    Path autoDir = canonPath(fmt("%1%/%2%/auto", config().stateDir, gcRootsDir));
+    createDirs(autoDir);
+    if (settings.restrictStoreEnumeration) {
+        stripDirectoryModeBits(autoDir, S_IRWXG | S_IRWXO);
+    }
+    Path realRoot = fmt("%1%/%2%", autoDir, hash);
     makeSymlink(realRoot, path);
     return {result::success()};
 } catch (...) {
@@ -1005,6 +1013,8 @@ try {
 
         std::thread([promise{std::move(promise)}, this, avail, getAvail]() mutable {
             setCurrentThreadName("auto gc");
+            detail::inAutoGCThread = true;
+            Finally resetAutoGC([]() { detail::inAutoGCThread = false; });
 
             try {
 

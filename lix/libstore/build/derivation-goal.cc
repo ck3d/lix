@@ -1224,8 +1224,8 @@ Path DerivationGoal::openLogFile()
         logDir = localStore->config().logDir;
     else
         logDir = settings.nixLogDir;
-    Path dir = fmt("%s/%s/%s/", logDir, LocalFSStore::drvsLogDir, baseName.substr(0, 2));
-    createDirs(dir);
+    Path dir = fmt("%s/%s/%s", logDir, LocalFSStore::drvsLogDir, baseName.substr(0, 2));
+    restrictBuildLogDir(logDir, baseName.substr(0, 2));
 
     Path logFileName = fmt("%s/%s%s", dir, baseName.substr(2),
         settings.compressLog ? ".bz2" : "");

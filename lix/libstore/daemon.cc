@@ -1,5 +1,6 @@
 #include "lix/libstore/daemon.hh"
 #include "filetransfer.hh"
+#include "lix/libstore/local-store.hh"
 #include "lix/libutil/async-io.hh"
 #include "lix/libutil/monitor-fd.hh"
 #include "lix/libstore/worker-protocol.hh"
@@ -45,6 +46,8 @@ Sink & operator << (Sink & sink, const Logger::Fields & fields)
 struct TunnelLogger : public Logger
 {
     FdSink & to;
+    Logger * daemonLogger;
+    TrustedFlag trusted;
 
     struct State
     {
@@ -59,9 +62,18 @@ struct TunnelLogger : public Logger
      */
     const WorkerProto::Version clientVersion;
 
-    TunnelLogger(FdSink & to, WorkerProto::Version clientVersion)
-        : to(to), clientVersion(clientVersion) {
+    TunnelLogger(FdSink & to, WorkerProto::Version clientVersion, Logger * daemonLogger, TrustedFlag trusted)
+        : to(to)
+        , daemonLogger(daemonLogger)
+        , trusted(trusted)
+        , clientVersion(clientVersion)
+    {
         assert(clientVersion >= MIN_SUPPORTED_WORKER_PROTO_VERSION);
+    }
+
+    bool redirectToDaemonLogger() const
+    {
+        return detail::inAutoGCThread && !trusted && settings.restrictStoreEnumeration;
     }
 
     BufferState enqueueMsg(const std::string & s)
@@ -86,6 +98,10 @@ struct TunnelLogger : public Logger
 
     BufferState log(Verbosity lvl, std::string_view s) override
     {
+        if (redirectToDaemonLogger()) {
+            return daemonLogger->log(lvl, s);
+        }
+
         if (lvl > verbosity) {
             return BufferState::HasSpace;
         }
@@ -97,6 +113,10 @@ struct TunnelLogger : public Logger
 
     BufferState logEI(const ErrorInfo & ei) override
     {
+        if (redirectToDaemonLogger()) {
+            return daemonLogger->logEI(ei);
+        }
+
         if (ei.level > verbosity) {
             return BufferState::HasSpace;
         }
@@ -148,6 +168,9 @@ struct TunnelLogger : public Logger
         ActivityId parent
     ) override
     {
+        if (redirectToDaemonLogger()) {
+            return BufferState::HasSpace;
+        }
         StringSink buf;
         buf << STDERR_START_ACTIVITY << act << lvl << type << s << fields << parent;
         return enqueueMsg(buf.s);
@@ -155,6 +178,9 @@ struct TunnelLogger : public Logger
 
     BufferState stopActivityImpl(ActivityId act) override
     {
+        if (redirectToDaemonLogger()) {
+            return BufferState::HasSpace;
+        }
         StringSink buf;
         buf << STDERR_STOP_ACTIVITY << act;
         return enqueueMsg(buf.s);
@@ -162,6 +188,9 @@ struct TunnelLogger : public Logger
 
     BufferState resultImpl(ActivityId act, ResultType type, const Fields & fields) override
     {
+        if (redirectToDaemonLogger()) {
+            return BufferState::HasSpace;
+        }
         StringSink buf;
         buf << STDERR_RESULT << act << type << fields;
         return enqueueMsg(buf.s);
@@ -267,6 +296,27 @@ static void requireTrustedRepair(TrustedFlag trusted, RepairFlag repair)
     }
 }
 
+/* Knowing a store path grants access to it, so do not reveal unknown ones
+   when 'restrict-store-enumeration' is enabled. Call this after reading the
+   arguments and startWork(). */
+static void requireTrustedEnumeration(TrustedFlag trusted)
+{
+    if (settings.restrictStoreEnumeration && !trusted) {
+        throw Error(
+            "enumerating store paths is not allowed because 'restrict-store-enumeration' is "
+            "enabled and you are not in 'trusted-users'"
+        );
+    }
+}
+
+static ValidPathInfo censorPathInfo(ValidPathInfo info, TrustedFlag trusted)
+{
+    if (settings.restrictStoreEnumeration && !trusted) {
+        info.deriver = std::nullopt;
+    }
+    return info;
+}
+
 static void performOp(AsyncIoRoot & aio, TunnelLogger * logger, ref<Store> store,
     TrustedFlag trusted, WorkerProto::Version clientVersion,
     Source & from, BufferedSink & to, WorkerProto::Op op)
@@ -347,6 +397,7 @@ static void performOp(AsyncIoRoot & aio, TunnelLogger * logger, ref<Store> store
     case WorkerProto::Op::QueryValidDerivers: {
         auto path = store->parseStorePath(readString(from));
         logger->startWork();
+        requireTrustedEnumeration(trusted);
         StorePathSet paths;
 
         #pragma GCC diagnostic push
@@ -429,7 +480,7 @@ static void performOp(AsyncIoRoot & aio, TunnelLogger * logger, ref<Store> store
         }();
         logger->stopWork();
 
-        to << WorkerProto::Serialise<ValidPathInfo>::write(wconn, *pathInfo);
+        to << WorkerProto::Serialise<ValidPathInfo>::write(wconn, censorPathInfo(*pathInfo, trusted));
         break;
     }
 
@@ -618,6 +669,7 @@ static void performOp(AsyncIoRoot & aio, TunnelLogger * logger, ref<Store> store
 
     case WorkerProto::Op::FindRoots: {
         logger->startWork();
+        requireTrustedEnumeration(trusted);
         auto & gcStore = require<GcStore>(*store);
         Roots roots = aio.blockOn(gcStore.findRoots(!trusted));
         logger->stopWork();
@@ -649,6 +701,7 @@ static void performOp(AsyncIoRoot & aio, TunnelLogger * logger, ref<Store> store
         GCResults results;
 
         logger->startWork();
+        requireTrustedEnumeration(trusted);
         if (options.ignoreLiveness)
             throw Error("ignore-liveness is not supported via the Lix daemon; try running the command again with `--store local` and as the user that owns the Nix store (usually root)");
         auto & gcStore = require<GcStore>(*store);
@@ -721,6 +774,7 @@ static void performOp(AsyncIoRoot & aio, TunnelLogger * logger, ref<Store> store
 
     case WorkerProto::Op::QueryAllValidPaths: {
         logger->startWork();
+        requireTrustedEnumeration(trusted);
         auto paths = aio.blockOn(store->queryAllValidPaths());
         logger->stopWork();
         to << WorkerProto::write(wconn, paths);
@@ -740,7 +794,8 @@ static void performOp(AsyncIoRoot & aio, TunnelLogger * logger, ref<Store> store
         logger->stopWork();
         if (info) {
             to << 1;
-            to << WorkerProto::write(wconn, static_cast<const UnkeyedValidPathInfo &>(*info));
+            auto censored = censorPathInfo(*info, trusted);
+            to << WorkerProto::write(wconn, static_cast<const UnkeyedValidPathInfo &>(censored));
         } else {
             to << 0;
         }
@@ -749,6 +804,7 @@ static void performOp(AsyncIoRoot & aio, TunnelLogger * logger, ref<Store> store
 
     case WorkerProto::Op::OptimiseStore:
         logger->startWork();
+        requireTrustedEnumeration(trusted);
         aio.blockOn(store->optimiseStore());
         logger->stopWork();
         to << 1;
@@ -758,6 +814,7 @@ static void performOp(AsyncIoRoot & aio, TunnelLogger * logger, ref<Store> store
         bool checkContents = readBool(from);
         bool repair = readBool(from);
         logger->startWork();
+        requireTrustedEnumeration(trusted);
         if (repair && !trusted)
             throw Error("you are not privileged to repair paths");
         bool errors = aio.blockOn(store->verifyStore(checkContents, (RepairFlag) repair));
@@ -884,8 +941,8 @@ void processConnection(
     if (clientVersion < MIN_SUPPORTED_WORKER_PROTO_VERSION)
         throw Error("the Nix client version is too old");
 
-    auto tunnelLogger = new TunnelLogger(to, clientVersion);
     auto prevLogger = nix::logger;
+    auto tunnelLogger = new TunnelLogger(to, clientVersion, prevLogger, trusted);
     logger = tunnelLogger;
 
     unsigned int opCount = 0;

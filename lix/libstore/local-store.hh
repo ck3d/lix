@@ -21,6 +21,13 @@
 
 namespace nix {
 
+namespace detail {
+extern thread_local bool inAutoGCThread;
+}
+
+void stripDirectoryModeBits(const Path & path, mode_t mask, bool ignoreMissing = false);
+
+void restrictBuildLogDir(const Path & logDir, std::string_view hashPrefix);
 
 /**
  * Nix store and database schema version.
